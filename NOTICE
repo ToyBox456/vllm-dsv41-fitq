@@ -1,4 +1,5 @@
-vllm-dsv41-fitq — vLLM 0.35.0 SM80 Disk-Engram & FITQ 1.0 Hybrid 2-Bucket MoE Patches
+vllm-dsv41-fitq — vLLM 0.35.0 SM80 Disk-Engram, FITQ 1.0 Hybrid 2-Bucket MoE,
+O_DIRECT TP=2 Prepack, Sleep Mode Level 2, and SM80 Trellis Kernel Patches
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
@@ -15,6 +16,7 @@ Third-Party Attributions
   under the Apache License, Version 2.0 (FORMAT.md and test vectors under CC BY 4.0).
   Upstream FITQ CUDA contributions incorporate Apache-2.0 work adapted from mattbelli
   (https://github.com/mattbelli/ds41-flash-3x80gb).
-  Note: The optional native CUDA extension `_fitq_C.so` is NOT bundled in this
-  repository; users supply or build `_fitq_C.so` separately from an appropriately
-  licensed `fitq_csrc` source tree.
+  Note: The optional native CUDA extension `_fitq_C.so` and upstream `fitq_csrc`
+  sources are NOT bundled in this repository; users supply `fitq_csrc` separately
+  from an appropriately licensed source tree. `scripts/patch_fitq_csrc.py` contains
+  only independently authored Apache-2.0 optimizations applied at build time.

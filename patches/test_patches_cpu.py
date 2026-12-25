@@ -529,6 +529,214 @@ def test_real_checkpoint_zero_mmap_and_io_probe() -> None:
     print(f"[PASS] test_real_checkpoint_zero_mmap_and_io_probe (bind={bind_ms:.2f} ms)")
 
 
+def test_fitq_prepack_bit_exact_parity() -> None:
+    """Verify offline prepack_fitq + fast prepacked reader matches legacy
+    _pack_fitq_layer_for_tp byte-for-byte on synthetic TP=2 layers."""
+    import json
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    workstation_dir = Path(__file__).resolve().parent
+    if str(workstation_dir) not in sys.path:
+        sys.path.insert(0, str(workstation_dir))
+    _scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
+    if _scripts_dir not in sys.path:
+        sys.path.insert(0, _scripts_dir)
+    import prepack_fitq_tp2
+    import vllm.models.deepseek_v41.nvidia.fitq_moe as fm
+
+    D = 64
+    I_full = 64
+    tp_size = 2
+    I_loc = I_full // tp_size
+    gu_w = fm._FITQ_CODE_W["t3"][0]
+    dn_w = fm._FITQ_CODE_W["t3"][0]
+
+    rng = np.random.default_rng(20261220)
+    fake_ops = SimpleNamespace(fitq_code_id=lambda c: {"t3": 7}[c])
+
+    with tempfile.TemporaryDirectory() as td:
+        fitq_dir = Path(td) / "fitq_t3"
+        fitq_dir.mkdir()
+
+        signs_chunks: list[bytes] = []
+        signs_tensors: dict[str, Any] = {}
+        s_off = 0
+
+        def add_sign(name: str, n_elems: int, block: int) -> None:
+            nonlocal s_off
+            arr = rng.integers(0, 2**31 - 1, size=(n_elems // 32,), dtype=np.uint32)
+            b = arr.tobytes()
+            signs_chunks.append(b)
+            signs_tensors[name] = {"block": block, "parts": {"bits": [s_off, len(b)]}}
+            s_off += len(b)
+
+        layers_meta: dict[str, Any] = {}
+        for l_idx, (n_fp4, n_fitq) in [(0, (2, 3)), (1, (0, 2))]:
+            shared_name = f"L{l_idx}.in.ffn.experts.gate_up"
+            add_sign(shared_name, D, 32)
+            l_chunks: list[bytes] = []
+            l_off = 0
+
+            def add_l(arr: np.ndarray) -> list[int]:
+                nonlocal l_off
+                b = np.ascontiguousarray(arr).tobytes()
+                l_chunks.append(b)
+                rec = [l_off, len(b)]
+                l_off += len(b)
+                return rec
+
+            experts = []
+            for e_idx in range(n_fitq):
+                dn_sign_name = f"L{l_idx}.in.ffn.experts.{e_idx}.down"
+                add_sign(dn_sign_name, I_full, 32)
+                gu_st = rng.integers(0, 2**32 - 1, size=((2 * I_full) // 16, D // 16, gu_w), dtype=np.uint32)
+                gu_sr = rng.standard_normal(size=(2 * I_full,)).astype(np.float16)
+                gu_os = rng.integers(0, 2**32 - 1, size=((2 * I_full) // 32,), dtype=np.uint32)
+                dn_st = rng.integers(0, 2**32 - 1, size=(D // 16, I_full // 16, dn_w), dtype=np.uint32)
+                dn_sr = rng.standard_normal(size=(D,)).astype(np.float16)
+                dn_os = rng.integers(0, 2**32 - 1, size=(D // 32,), dtype=np.uint32)
+                experts.append({
+                    "local_cold_idx": e_idx,
+                    "gate_up": {
+                        "code": "t3",
+                        "rot_in": 32,
+                        "rot_out": 32,
+                        "unit": 0.0209,
+                        "parts": {
+                            "out_signs": add_l(gu_os),
+                            "s_row": add_l(gu_sr),
+                            "streams": add_l(gu_st),
+                        },
+                    },
+                    "down": {
+                        "code": "t3",
+                        "rot_in": 32,
+                        "rot_out": 32,
+                        "sign_in": dn_sign_name,
+                        "unit": 0.0195,
+                        "parts": {
+                            "out_signs": add_l(dn_os),
+                            "s_row": add_l(dn_sr),
+                            "streams": add_l(dn_st),
+                        },
+                    },
+                })
+            l_file = f"layer_{l_idx:02d}.bin"
+            (fitq_dir / l_file).write_bytes(b"".join(l_chunks))
+            layers_meta[str(l_idx)] = {
+                "n_fp4": n_fp4,
+                "n_fitq": n_fitq,
+                "file": l_file,
+                "shared_gu_sign_in": shared_name,
+                "experts": experts,
+            }
+
+        (fitq_dir / "signs.bin").write_bytes(b"".join(signs_chunks))
+        manifest_path = fitq_dir / "manifest.json"
+        manifest_path.write_text(
+            json.dumps({
+                "signs_file": "signs.bin",
+                "signs_tensors": signs_tensors,
+                "total_fitq_experts": 5,
+                "total_fitq_bytes": 0,
+                "layers": layers_meta,
+            }),
+            encoding="utf-8",
+        )
+
+        # Build prepacked TP=2 artifacts
+        prepack_fitq_tp2.prepack_fitq(
+            manifest_path=manifest_path,
+            hidden_size=D,
+            intermediate_size=I_full,
+            tp_size=tp_size,
+            compute_sha256=True,
+        )
+
+        # Compare legacy vs prepacked on CPU for both ranks and both layers
+        with patch.object(fm, "_load_fitq_ops", return_value=fake_ops):
+            for tp_rank in range(tp_size):
+                for l_idx in (0, 1):
+                    with patch.dict(os.environ, {"VLLM_DSV41_FITQ_PREPACK": "0"}):
+                        leg = fm._pack_fitq_layer_for_tp(
+                            manifest_path=manifest_path,
+                            layer_idx=l_idx,
+                            tp_rank=tp_rank,
+                            tp_size=tp_size,
+                            hidden_size=D,
+                            intermediate_size_per_partition=I_loc,
+                            device=torch.device("cpu"),
+                        )
+                    with patch.dict(os.environ, {"VLLM_DSV41_FITQ_PREPACK": "1"}):
+                        fast = fm._pack_fitq_layer_for_tp(
+                            manifest_path=manifest_path,
+                            layer_idx=l_idx,
+                            tp_rank=tp_rank,
+                            tp_size=tp_size,
+                            hidden_size=D,
+                            intermediate_size_per_partition=I_loc,
+                            device=torch.device("cpu"),
+                        )
+                    assert torch.equal(leg["pool"], fast["pool"])
+                    assert torch.equal(leg["shared_gu_sign"], fast["shared_gu_sign"])
+                    assert torch.equal(leg["meta"], fast["meta"])
+                    assert torch.equal(leg["units"], fast["units"])
+                    assert torch.equal(leg["expert_map"], fast["expert_map"])
+                    assert leg["shared_gu_rot_in"] == fast["shared_gu_rot_in"]
+                    assert leg["gu_code_id"] == fast["gu_code_id"]
+                    assert leg["dn_code_id"] == fast["dn_code_id"]
+                    # Relative offsets embedded in ptrs must match identically
+                    leg_rel = leg["ptrs"].clone()
+                    fast_rel = fast["ptrs"].clone()
+                    leg_base = int(leg["pool"].data_ptr())
+                    fast_base = int(fast["pool"].data_ptr())
+                    leg_si = int(leg["shared_gu_sign"].data_ptr())
+                    fast_si = int(fast["shared_gu_sign"].data_ptr())
+                    leg_rel = torch.where(leg_rel == leg_si, torch.tensor(-2), leg_rel - leg_base)
+                    fast_rel = torch.where(fast_rel == fast_si, torch.tensor(-2), fast_rel - fast_base)
+                    assert torch.equal(leg_rel, fast_rel)
+
+            # All readers must auto-close once final layer finishes
+            assert not fm._PREPACK_READERS
+
+            # Verify in-place reload (Sleep Mode level 2) preserves data_ptr and bytes
+            for tp_rank in range(tp_size):
+                pools = {}
+                for l_idx in (0, 1):
+                    with patch.dict(os.environ, {"VLLM_DSV41_FITQ_PREPACK": "1"}):
+                        orig = fm._pack_fitq_layer_for_tp(
+                            manifest_path=manifest_path,
+                            layer_idx=l_idx,
+                            tp_rank=tp_rank,
+                            tp_size=tp_size,
+                            hidden_size=D,
+                            intermediate_size_per_partition=I_loc,
+                            device=torch.device("cpu"),
+                        )
+                    ref = orig["pool"].clone()
+                    orig["pool"].zero_()
+                    pools[l_idx] = (orig["pool"], int(orig["pool"].data_ptr()), ref)
+                for l_idx in (0, 1):
+                    buf, old_ptr, ref = pools[l_idx]
+                    with patch.dict(os.environ, {"VLLM_DSV41_FITQ_PREPACK": "1"}):
+                        fm._reload_fitq_layer_inplace(
+                            manifest_path=manifest_path,
+                            layer_idx=l_idx,
+                            tp_rank=tp_rank,
+                            tp_size=tp_size,
+                            hidden_size=D,
+                            intermediate_size_per_partition=I_loc,
+                            pool_gpu=buf,
+                        )
+                    assert int(buf.data_ptr()) == old_ptr
+                    assert torch.equal(buf, ref)
+            assert not fm._PREPACK_READERS
+
+    print("[PASS] test_fitq_prepack_bit_exact_parity")
+
+
 def main() -> None:
     assert os.environ.get("CUDA_VISIBLE_DEVICES", None) == "", (
         "Run with CUDA_VISIBLE_DEVICES='' so GPUs are never touched!"
@@ -541,6 +749,7 @@ def main() -> None:
     test_per_layer_variable_k()
     test_pcie_p2p_gates()
     test_fitq_hybrid_dispatch_and_dspark_patch()
+    test_fitq_prepack_bit_exact_parity()
     test_real_checkpoint_zero_mmap_and_io_probe()
     print("ALL CPU PATCH TESTS PASSED.")
 

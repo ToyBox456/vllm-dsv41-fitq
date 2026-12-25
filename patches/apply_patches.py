@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Idempotent patcher for vLLM 0.35.0 DeepSeek-V4.1-Flash SM80 (2x 80GB Ampere / CMP 170HX).
+"""Idempotent patcher for vLLM 0.35.0 DeepSeek-V4.1-Flash SM80 (2x 80 GiB Ampere / CMP 170HX).
 
 Always restores from `<file>.orig` (created once on first run) before applying
 exact anchored edits, so re-running after updating this script produces a clean,
@@ -43,6 +43,12 @@ Patches applied:
       `VocabParallelEmbedding` and `ParallelLMHead` allocations during draft
       init (`has_own_embed_tokens = has_own_lm_head = False`, aliased from target
       immediately after load), saving ~1.23 GiB/GPU transient peak VRAM.
+  14. `device_allocator/__init__.py`, `v1/worker/gpu_worker.py`,
+      `model_executor/layers/quantization/mxfp4.py`, `v1/worker/gpu/model_runner.py`:
+      Sleep Mode Level 2 (`"fitq"` deferrable tag, 0 B weight CPU backup, in-place
+      `O_DIRECT` FITQ reload on wake), deferred FITQ pool materialization with target
+      weights MemPool trim (~6 GiB lower cold-boot peak), and `Mxfp4MoEMethod` reload
+      leak guard.
 """
 
 from __future__ import annotations
@@ -1529,6 +1535,210 @@ def apply_all(vllm_root: Path, patch_dir: Path) -> None:
             ),
         ],
         tag="nvidia/dspark.py",
+    )
+
+    # 14. device_allocator/__init__.py + v1/worker/gpu_worker.py + v1/worker/gpu/model_runner.py
+    # (a) Register deferrable CuMemAllocator tag "fitq" for FITQ expert pools
+    #     (~54.6 GiB/rank): automatically discarded with 0 B CPU backup on sleep,
+    #     stays unmapped during `wake_up(tags=["weights"])` + `layerwise` safetensors
+    #     reload (leaving ~55 GiB free VRAM so `materialize_layer` never OOMs), then
+    #     remapped and refilled in place via O_DIRECT right before `wake_up(kv_cache)`.
+    # (b) Split the `weights` CuMemAllocator MemPool between target model load
+    #     and draft/speculator load so `CuMemAllocator._trim()` reclaims ~7 GiB
+    #     of freed target PWAL blocks (PyTorch #145168) before DSpark loads.
+    _patch_file(
+        vllm_root / "device_allocator/__init__.py",
+        [
+            (
+                'DEFERRABLE_TAGS: tuple[str, ...] = ("weights", "kv_cache")',
+                'DEFERRABLE_TAGS: tuple[str, ...] = ("weights", "kv_cache", "fitq")',
+            ),
+        ],
+        tag="device_allocator/__init__.py",
+    )
+
+    _patch_file(
+        vllm_root / "v1/worker/gpu_worker.py",
+        [
+            (
+                '    def _discardable_parameters(self, model: nn.Module) -> set[int]:\n'
+                '        """Storage of the parameters the weight update rewrites."""\n'
+                '        storage = {\n'
+                '            name: parameter.untyped_storage().data_ptr()\n'
+                '            for name, parameter in self._get_sleep_parameters(model).items()\n'
+                '        }',
+                '    def _discardable_parameters(self, model: nn.Module) -> set[int]:\n'
+                '        """Storage of the parameters the weight update rewrites."""\n'
+                '        storage = {\n'
+                '            name: parameter.untyped_storage().data_ptr()\n'
+                '            for name, parameter in self._get_sleep_parameters(model).items()\n'
+                '        }\n'
+                '        for bname, buf in model.named_buffers():\n'
+                '            if (\n'
+                '                bname.endswith(".fitq_expert_pool")\n'
+                '                and buf is not None\n'
+                '                and buf.numel() > 0\n'
+                '            ):\n'
+                '                storage[bname] = buf.untyped_storage().data_ptr()',
+            ),
+            (
+                '    def load_model(self, *, load_dummy_weights: bool = False) -> None:\n'
+                '        with (\n'
+                '            self._maybe_get_memory_pool_context(tag="weights"),\n'
+                '            set_current_vllm_config(self.vllm_config),\n'
+                '            self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),\n'
+                '            self._external_weight_charges.track(),\n'
+                '        ):\n'
+                '            self.model_runner.load_model(load_dummy_weights=load_dummy_weights)',
+                '    def load_model(self, *, load_dummy_weights: bool = False) -> None:\n'
+                '        with (\n'
+                '            set_current_vllm_config(self.vllm_config),\n'
+                '            self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),\n'
+                '            self._external_weight_charges.track(),\n'
+                '        ):\n'
+                '            self.model_runner.load_model(\n'
+                '                load_dummy_weights=load_dummy_weights,\n'
+                '                _weights_pool_factory=lambda: self._maybe_get_memory_pool_context(\n'
+                '                    tag="weights"\n'
+                '                ),\n'
+                '            )',
+            ),
+            (
+                '        with kv_cache_loan, set_current_vllm_config(self.vllm_config):\n'
+                '            self.model_runner.reload_weights(\n'
+                '                weights_iterator, weights_path, is_checkpoint_format\n'
+                '            )',
+                '        with kv_cache_loan, set_current_vllm_config(self.vllm_config):\n'
+                '            self.model_runner.reload_weights(\n'
+                '                weights_iterator, weights_path, is_checkpoint_format\n'
+                '            )\n'
+                '            if weights_iterator is None:\n'
+                '                import gc as _gc\n'
+                '                from vllm.models.deepseek_v41.nvidia.fitq_moe import (\n'
+                '                    reload_all_fitq_pools_inplace,\n'
+                '                )\n'
+                '\n'
+                '                _gc.collect()\n'
+                '                torch.accelerator.empty_cache()\n'
+                '                if self.vllm_config.model_config.enable_cumem_allocator:\n'
+                '                    self.sleep_mode_backend.resume(["fitq"])\n'
+                '                reload_all_fitq_pools_inplace(self.model_runner.get_model())\n'
+                '                _gc.collect()\n'
+                '                torch.accelerator.empty_cache()',
+            ),
+        ],
+        tag="v1/worker/gpu_worker.py",
+    )
+
+    # 14c. model_executor/layers/quantization/mxfp4.py
+    # During layerwise reload_weights, Mxfp4MoEMethod._setup_kernel runs on
+    # temporary tensors that _copy_and_restore_kernel_tensors copies in place
+    # back into the permanent CuMemAllocator tensors. Rebuilding moe_kernel on
+    # reload pins the temporary scales/workspaces on `self.moe_quant_config`,
+    # leaking ~500 MiB/cycle and leaving stale pointers outside CuMemAllocator.
+    _patch_file(
+        vllm_root / "model_executor/layers/quantization/mxfp4.py",
+        [
+            (
+                '        # Build quant config\n'
+                '        self._build_moe_kernel(layer)',
+                '        # Build quant config (skip on reload: existing moe_kernel already\n'
+                '        # binds the permanent CuMemAllocator buffers that layerwise copies into)\n'
+                '        if self.moe_kernel is None:\n'
+                '            self._build_moe_kernel(layer)',
+            ),
+        ],
+        tag="quantization/mxfp4.py",
+    )
+
+    _patch_file(
+        vllm_root / "v1/worker/gpu/model_runner.py",
+        [
+            (
+                '        time_before_load = time.perf_counter()\n'
+                '        if model is None and load_dummy_weights:\n'
+                '            self.load_config.load_format = "dummy"\n'
+                '        self.eplb.prepare_load()\n'
+                '        eplb_models_added = False\n'
+                '        with DeviceMemoryProfiler() as m:',
+                '        _weights_pool_factory = kwargs.pop("_weights_pool_factory", None)\n'
+                '        from contextlib import ExitStack\n'
+                '\n'
+                '        _wpool_stack = ExitStack()\n'
+                '        if _weights_pool_factory is not None:\n'
+                '            _wpool_stack.enter_context(_weights_pool_factory())\n'
+                '        try:\n'
+                '            return self._load_model_inner(\n'
+                '                load_dummy_weights=load_dummy_weights,\n'
+                '                model=model,\n'
+                '                _weights_pool_factory=_weights_pool_factory,\n'
+                '                _wpool_stack=_wpool_stack,\n'
+                '            )\n'
+                '        finally:\n'
+                '            _wpool_stack.close()\n'
+                '\n'
+                '    def _load_model_inner(\n'
+                '        self,\n'
+                '        *,\n'
+                '        load_dummy_weights: bool = False,\n'
+                '        model: nn.Module | None = None,\n'
+                '        _weights_pool_factory=None,\n'
+                '        _wpool_stack=None,\n'
+                '    ) -> None:\n'
+                '        time_before_load = time.perf_counter()\n'
+                '        if model is None and load_dummy_weights:\n'
+                '            self.load_config.load_format = "dummy"\n'
+                '        self.eplb.prepare_load()\n'
+                '        eplb_models_added = False\n'
+                '        with DeviceMemoryProfiler() as m:',
+            ),
+            (
+                '            # Capture warmup providers selected while constructing the model.\n'
+                '            with self.jit_warmup_registry.activate():\n'
+                '                self.model = model or model_loader.load_model(\n'
+                '                    vllm_config=self.vllm_config,\n'
+                '                    model_config=self.vllm_config.model_config,\n'
+                '                )\n'
+                '            log_layer_backends(self.model, self.vllm_config.model_config)',
+                '            # Capture warmup providers selected while constructing the model.\n'
+                '            from vllm.models.deepseek_v41.nvidia.fitq_moe import (\n'
+                '                defer_fitq_pool_load,\n'
+                '                finalize_deferred_fitq_loads,\n'
+                '            )\n'
+                '\n'
+                '            with self.jit_warmup_registry.activate(), defer_fitq_pool_load():\n'
+                '                self.model = model or model_loader.load_model(\n'
+                '                    vllm_config=self.vllm_config,\n'
+                '                    model_config=self.vllm_config.model_config,\n'
+                '                )\n'
+                '            if _weights_pool_factory is not None and _wpool_stack is not None:\n'
+                '                # Close and trim target weights MemPool BEFORE materializing\n'
+                '                # the 54.61 GiB/rank FITQ pools so ~7 GiB of freed target PWAL\n'
+                '                # segments (PyTorch #145168) return to CUDA first.\n'
+                '                import gc as _gc\n'
+                '                _wpool_stack.close()\n'
+                '                _gc.collect()\n'
+                '                torch.accelerator.empty_cache()\n'
+                '                _wpool_stack.enter_context(_weights_pool_factory())\n'
+                '            finalize_deferred_fitq_loads(self.model)\n'
+                '            log_layer_backends(self.model, self.vllm_config.model_config)',
+            ),
+            (
+                '            if isinstance(self.speculator, DraftModelSpeculator):\n'
+                '                with self.draft_context(), self.jit_warmup_registry.activate():',
+                '            if isinstance(self.speculator, DraftModelSpeculator):\n'
+                '                if _weights_pool_factory is not None and _wpool_stack is not None:\n'
+                '                    # Exit and trim target weights MemPool before draft load\n'
+                '                    # so freed target PWAL segments are returned to CUDA.\n'
+                '                    import gc as _gc\n'
+                '                    _wpool_stack.close()\n'
+                '                    _gc.collect()\n'
+                '                    torch.accelerator.empty_cache()\n'
+                '                    _wpool_stack.enter_context(_weights_pool_factory())\n'
+                '                with self.draft_context(), self.jit_warmup_registry.activate():',
+            ),
+        ],
+        tag="v1/worker/gpu/model_runner.py",
     )
 
 
